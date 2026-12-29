@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::tree::{compute_zones, Direction, LayoutNode};
+use crate::layout::tree::{compute_zones, LayoutNode};
 use crate::layout::Rect;
 
 pub const CONFIG_FILE_NAME: &str = "layouts.json";
@@ -92,56 +92,10 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let zone = || LayoutNode::zone(None);
-        let presets = vec![
-            LayoutPreset {
-                name: "左半 + 右三等分".to_string(),
-                root: LayoutNode::split(
-                    Direction::Horizontal,
-                    vec![
-                        ("100/2", zone()),
-                        ("50/3", zone()),
-                        ("50/3", zone()),
-                        ("50/3", zone()),
-                    ],
-                ),
-            },
-            LayoutPreset {
-                name: "左半 + 15/20/15".to_string(),
-                root: LayoutNode::split(
-                    Direction::Horizontal,
-                    vec![
-                        ("50", zone()),
-                        ("15", zone()),
-                        ("20", zone()),
-                        ("15", zone()),
-                    ],
-                ),
-            },
-            LayoutPreset {
-                name: "左右对半".to_string(),
-                root: LayoutNode::split(
-                    Direction::Horizontal,
-                    vec![("50", zone()), ("50", zone())],
-                ),
-            },
-            LayoutPreset {
-                name: "左主60 + 右上下".to_string(),
-                root: LayoutNode::split(
-                    Direction::Horizontal,
-                    vec![
-                        ("60", zone()),
-                        (
-                            "40",
-                            LayoutNode::split(
-                                Direction::Vertical,
-                                vec![("50", zone()), ("50", zone())],
-                            ),
-                        ),
-                    ],
-                ),
-            },
-        ];
+        let presets = vec![LayoutPreset {
+            name: "整屏单区".to_string(),
+            root: LayoutNode::zone(None),
+        }];
         Self {
             zone_gap_px: 0,
             right_edge_trigger_px: 44,
@@ -285,7 +239,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
-    use crate::layout::tree::compute_zones;
+    use crate::layout::tree::{compute_zones, Direction, LayoutNode};
     use crate::layout::Rect;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -302,23 +256,75 @@ mod tests {
         assert!(!config.enable_hotkeys);
         assert!(!config.suppress_windows_snap);
         assert_eq!(config.active_preset_index, 0);
-        let names: Vec<&str> = config.presets.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "左半 + 右三等分",
-                "左半 + 15/20/15",
-                "左右对半",
-                "左主60 + 右上下"
-            ]
-        );
+        assert_eq!(config.presets.len(), 1);
+        assert_eq!(config.presets[0].name, "整屏单区");
+        assert_eq!(config.presets[0].root, LayoutNode::zone(None));
     }
 
     #[test]
     fn all_default_presets_compute_clean_work_area_partitions() {
         let area = Rect::new(0, 0, 1920, 1040);
-        let config = Config::default();
+        let zones = compute_zones(&Config::default().presets[0].root, area, 96, 0).unwrap();
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].rect, area);
+    }
 
+    #[test]
+    fn multi_zone_formula_presets_roundtrip_and_compute_cleanly() {
+        let area = Rect::new(0, 0, 1920, 1040);
+        let zone = || LayoutNode::zone(None);
+        let config = Config {
+            presets: vec![
+                super::LayoutPreset {
+                    name: "左半 + 右三等分".to_string(),
+                    root: LayoutNode::split(
+                        Direction::Horizontal,
+                        vec![
+                            ("100/2", zone()),
+                            ("50/3", zone()),
+                            ("50/3", zone()),
+                            ("50/3", zone()),
+                        ],
+                    ),
+                },
+                super::LayoutPreset {
+                    name: "左半 + 15/20/15".to_string(),
+                    root: LayoutNode::split(
+                        Direction::Horizontal,
+                        vec![
+                            ("50", zone()),
+                            ("15", zone()),
+                            ("20", zone()),
+                            ("15", zone()),
+                        ],
+                    ),
+                },
+                super::LayoutPreset {
+                    name: "左右对半".to_string(),
+                    root: LayoutNode::split(
+                        Direction::Horizontal,
+                        vec![("50", zone()), ("50", zone())],
+                    ),
+                },
+                super::LayoutPreset {
+                    name: "左主60 + 右上下".to_string(),
+                    root: LayoutNode::split(
+                        Direction::Horizontal,
+                        vec![
+                            ("60", zone()),
+                            (
+                                "40",
+                                LayoutNode::split(
+                                    Direction::Vertical,
+                                    vec![("50", zone()), ("50", zone())],
+                                ),
+                            ),
+                        ],
+                    ),
+                },
+            ],
+            ..Config::default()
+        };
         let widths0: Vec<i32> = compute_zones(&config.presets[0].root, area, 96, 0)
             .unwrap()
             .iter()
@@ -345,14 +351,15 @@ mod tests {
         assert_eq!(zones3[0].rect, Rect::new(0, 0, 1152, 1040));
         assert_eq!(zones3[1].rect, Rect::new(1152, 0, 1920, 520));
         assert_eq!(zones3[2].rect, Rect::new(1152, 520, 1920, 1040));
+        assert_eq!(Config::from_json(&config.to_json().unwrap()).unwrap(), config);
     }
 
     #[test]
     fn json_roundtrip_is_stable_and_utf8_names_survive() {
         let config = Config::default();
         let json = config.to_json().unwrap();
-        assert!(json.contains("左半 + 右三等分"));
-        assert!(json.contains("\"direction\": \"horizontal\""));
+        assert!(json.contains("整屏单区"));
+        assert!(json.contains("\"type\": \"zone\""));
         let parsed = Config::from_json(&json).unwrap();
         assert_eq!(parsed, config);
 
@@ -386,7 +393,7 @@ mod tests {
         assert_eq!(config.undock_drag_threshold_px, 0);
         assert_eq!(config.max_dock_ratio, 0.70);
         assert!(!config.enable_hotkeys);
-        assert_eq!(config.active_preset_index, 3);
+        assert_eq!(config.active_preset_index, 0);
     }
 
     #[test]
@@ -427,19 +434,23 @@ mod tests {
         let path = dir.join("layouts.json");
 
         let mut config = Config::default();
+        config.presets.push(super::LayoutPreset {
+            name: "第二套".to_string(),
+            root: LayoutNode::zone(None),
+        });
         config.zone_gap_px = 6;
-        config.active_preset_index = 2;
+        config.active_preset_index = 1;
         config.save_to(&path).unwrap();
         let first = Config::load_from(&path).unwrap();
         assert_eq!(first.zone_gap_px, 6);
-        assert_eq!(first.active_preset_index, 2);
+        assert_eq!(first.active_preset_index, 1);
 
         config.zone_gap_px = 9;
-        config.active_preset_index = 3;
+        config.active_preset_index = 0;
         config.save_to(&path).unwrap();
         let second = Config::load_from(&path).unwrap();
         assert_eq!(second.zone_gap_px, 9);
-        assert_eq!(second.active_preset_index, 3);
+        assert_eq!(second.active_preset_index, 0);
         assert!(!dir.join("layouts.json.tmp").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
