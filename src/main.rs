@@ -31,10 +31,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_SHIFT, VK_0, VK_C, VK_LBUTTON, VK_LEFT, VK_RIGHT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, IsDialogMessageW, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
-    TranslateMessage,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetForegroundWindow, GetMessageW, IsDialogMessageW, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, MSGFLT_ALLOW,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, MSG, WM_CLOSE, WM_CONTEXTMENU,
     WM_CANCELMODE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
@@ -59,6 +59,9 @@ const TIMER_DELAY_AFTER_MOVESIZEEND_MS: u32 = 25;
 const TIMER_DELAY_FALLBACK_LBUTTONUP_MS: u32 = 90;
 const TIMER_DOCK_WATCHDOG: usize = 2;
 const TIMER_DOCK_WATCHDOG_MS: u32 = 400;
+const TIMER_TRAY_RETRY: usize = 3;
+const TIMER_TRAY_RETRY_MS: u32 = 1000;
+const MAX_TRAY_RETRY_ATTEMPTS: u32 = 120;
 const ZONE_UNSNAP_TOLERANCE_PX: i32 = 30;
 
 const HOTKEY_DOCK_RIGHT_SHRINK: i32 = 101;
@@ -266,6 +269,8 @@ struct App {
     last_center: Option<(HWND, usize, Instant)>,
     is_elevated: bool,
     watchdog_running: bool,
+    tray_retry_running: bool,
+    tray_retry_attempts: u32,
     snap_suppressor: SnapSuppressor,
 }
 
@@ -460,6 +465,9 @@ unsafe fn run_application() {
             return;
         }
     };
+    if taskbar_message != 0 {
+        let _ = unsafe { ChangeWindowMessageFilterEx(msg_hwnd, taskbar_message, MSGFLT_ALLOW, None) };
+    }
     let mut overlay = match Overlay::new(hinstance, Some(wndproc)) {
         Ok(overlay) => overlay,
         Err(error) => {
@@ -497,6 +505,7 @@ unsafe fn run_application() {
         is_elevated,
     );
     let _ = tray.set_tip(&initial_tip);
+    let tray_added = tray.is_added();
 
     let mut snap_suppressor = SnapSuppressor::new();
     snap_suppressor.sync(config.suppress_windows_snap);
@@ -516,11 +525,16 @@ unsafe fn run_application() {
         last_center: None,
         is_elevated,
         watchdog_running: false,
+        tray_retry_running: false,
+        tray_retry_attempts: 0,
         snap_suppressor,
     };
     APP_STATE.with(|cell| {
         *cell.borrow_mut() = Some(app);
     });
+    if !tray_added {
+        with_state(sync_tray_retry_timer);
+    }
 
     if let Some(warning) = startup_warning {
         tray::show_error(msg_hwnd, &warning);
@@ -552,6 +566,7 @@ unsafe fn run_application() {
             unsafe {
                 let _ = KillTimer(Some(app.msg_hwnd), TIMER_PENDING_ACTION);
                 let _ = KillTimer(Some(app.msg_hwnd), TIMER_DOCK_WATCHDOG);
+                let _ = KillTimer(Some(app.msg_hwnd), TIMER_TRAY_RETRY);
             }
             app.watchdog_running = false;
             app.pending = None;
@@ -607,6 +622,26 @@ fn sync_watchdog_timer(app: &mut App) {
             let _ = KillTimer(Some(app.msg_hwnd), TIMER_DOCK_WATCHDOG);
         }
         app.watchdog_running = false;
+    }
+}
+
+fn sync_tray_retry_timer(app: &mut App) {
+    let need = !app.tray.is_added() && app.tray_retry_attempts < MAX_TRAY_RETRY_ATTEMPTS;
+    if need && !app.tray_retry_running {
+        unsafe {
+            SetTimer(
+                Some(app.msg_hwnd),
+                TIMER_TRAY_RETRY,
+                TIMER_TRAY_RETRY_MS,
+                None,
+            );
+        }
+        app.tray_retry_running = true;
+    } else if !need && app.tray_retry_running {
+        unsafe {
+            let _ = KillTimer(Some(app.msg_hwnd), TIMER_TRAY_RETRY);
+        }
+        app.tray_retry_running = false;
     }
 }
 
@@ -699,6 +734,19 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 sync_watchdog_timer(app);
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_TRAY_RETRY => {
+            with_state(|app| {
+                let tip = format_tray_tip(
+                    app.config.active_preset().map(|preset| preset.name.as_str()),
+                    app.is_elevated,
+                );
+                if !app.tray.try_install(&tip) {
+                    app.tray_retry_attempts += 1;
+                }
+                sync_tray_retry_timer(app);
             });
             LRESULT(0)
         }
@@ -1514,15 +1562,16 @@ fn handle_tray_command(command: tray::TrayCommand) {
 
 fn handle_taskbar_created() {
     with_state(|app| {
-        app.tray.reinstall();
-        // 任务栏重建后实时读取最新工作区并重新渲染最终态。
-        let _ = app.dock.reconcile(&app.config);
-        sync_watchdog_timer(app);
         let tip = format_tray_tip(
             app.config.active_preset().map(|preset| preset.name.as_str()),
             app.is_elevated,
         );
-        let _ = app.tray.set_tip(&tip);
+        app.tray_retry_attempts = 0;
+        let _ = app.tray.reinstall(&tip);
+        sync_tray_retry_timer(app);
+        // 任务栏重建后实时读取最新工作区并重新渲染最终态。
+        let _ = app.dock.reconcile(&app.config);
+        sync_watchdog_timer(app);
     });
 }
 

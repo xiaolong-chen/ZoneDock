@@ -21,11 +21,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    GetSystemMetrics, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, SetForegroundWindow,
-    TrackPopupMenu, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    GetSystemMetrics, LoadImageW, MessageBoxW, PostMessageW, SetForegroundWindow, TrackPopupMenu,
+    HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    MB_SETFOREGROUND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXSMICON,
+    SM_CYSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 pub const APP_ICON_RES_ID: u16 = 1;
@@ -62,6 +61,13 @@ pub struct Tray {
     added: bool,
 }
 
+/// 仅 `ERROR_ACCESS_DENIED (5)`（如低完整性沙箱目录）视为致命错误并弹窗退出；
+/// 开机早于 explorer.exe 任务栏就绪时的 `0x80004005 (E_FAIL)`、`1460 (ERROR_TIMEOUT)` 等
+/// 属于瞬态错误，允许后台延迟重试并监听 `TaskbarCreated`。
+pub fn is_fatal_tray_error(code: u32) -> bool {
+    code == 5
+}
+
 impl Tray {
     pub fn new(hwnd: HWND, hinstance: HINSTANCE) -> Result<Self, String> {
         let width = unsafe { GetSystemMetrics(SM_CXSMICON) };
@@ -75,22 +81,23 @@ impl Tray {
             hicon,
             added: false,
         };
-        if let Err(code) = tray.install() {
-            unsafe {
-                let _ = DestroyIcon(tray.hicon);
+        let initial_tip = "ZoneDock — 左右贴边停靠 · 公式分屏";
+        if let Err(code) = tray.install_with_tip(initial_tip, 3) {
+            if is_fatal_tray_error(code) {
+                unsafe {
+                    let _ = DestroyIcon(tray.hicon);
+                }
+                tray.hicon = HICON(null_mut());
+                return Err(
+                    "Shell_NotifyIconW(NIM_ADD) 添加托盘图标失败（Win32 错误 5：拒绝访问 / UIPI 拦截）。\n\n\
+                     原因：当前目录带有 Windows 低完整性（Low Mandatory Level）沙箱标记，低权限进程无法注册托盘图标或移动普通程序窗口。\n\n\
+                     解决办法：请将 ZoneDock.exe「复制」到桌面或普通可写文件夹后再双击运行。"
+                        .to_string(),
+                );
             }
-            tray.hicon = HICON(null_mut());
-            let message = if code == 5 {
-                "Shell_NotifyIconW(NIM_ADD) 添加托盘图标失败（Win32 错误 5：拒绝访问 / UIPI 拦截）。\n\n\
-                 原因：当前目录带有 Windows 低完整性（Low Mandatory Level）沙箱标记，低权限进程无法注册托盘图标或移动普通程序窗口。\n\n\
-                 解决办法：请将 ZoneDock.exe「复制」到桌面或普通可写文件夹后再双击运行。"
-                    .to_string()
-            } else {
-                format!("Shell_NotifyIconW(NIM_ADD) 添加托盘图标失败（Win32 错误 {code}）")
-            };
-            return Err(message);
+            return Ok(tray);
         }
-        let _ = tray.set_tip("ZoneDock — 左右贴边停靠 · 公式分屏");
+        let _ = tray.set_tip(initial_tip);
         Ok(tray)
     }
 
@@ -110,42 +117,43 @@ impl Tray {
         data
     }
 
-    fn install(&mut self) -> Result<(), u32> {
-        let data = self.notification_data(Some("ZoneDock — 左右贴边停靠 · 公式分屏"));
+    fn install_with_tip(&mut self, tip: &str, max_attempts: usize) -> Result<(), u32> {
+        let data = self.notification_data(Some(tip));
         let mut last_err = 0_u32;
-        for attempt in 0..3 {
+        for attempt in 0..max_attempts {
             unsafe { SetLastError(WIN32_ERROR(0)) };
             if unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
                 self.added = true;
                 return Ok(());
             }
             last_err = unsafe { GetLastError() }.0;
-            if last_err == 1460 && attempt < 2 {
-                // ERROR_TIMEOUT：Shell 初始化忙，短暂重试。
+            if !is_fatal_tray_error(last_err) && attempt + 1 < max_attempts {
+                // 开机早于 explorer.exe 任务栏就绪：Shell 可能尚未接受 NIM_ADD，短暂重试。
                 std::thread::sleep(Duration::from_millis(150));
                 continue;
             }
             break;
         }
-        if last_err != 5 {
-            if let Ok(sys_icon) = unsafe { LoadIconW(None, IDI_APPLICATION) } {
-                let mut fallback = data;
-                fallback.hIcon = sys_icon;
-                unsafe { SetLastError(WIN32_ERROR(0)) };
-                if unsafe { Shell_NotifyIconW(NIM_ADD, &fallback) }.as_bool() {
-                    self.added = true;
-                    return Ok(());
-                }
-            }
-        }
         self.added = false;
         Err(last_err)
     }
 
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
+    pub fn try_install(&mut self, tip: &str) -> bool {
+        let data = self.notification_data(Some(tip));
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
+        self.added = added;
+        added
+    }
+
     /// Explorer 重启后任务栏图标会丢失；收到 TaskbarCreated 时重新添加。
-    pub fn reinstall(&mut self) {
+    pub fn reinstall(&mut self, tip: &str) -> bool {
         self.added = false;
-        let _ = self.install();
+        self.try_install(tip)
     }
 
     pub fn set_tip(&self, tip: &str) -> bool {
@@ -592,4 +600,18 @@ pub fn show_help_nonblocking() {
         }
         HELP_OPEN.store(false, Ordering::Release);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_fatal_tray_error;
+
+    #[test]
+    fn fatal_tray_error_only_flags_access_denied() {
+        assert!(is_fatal_tray_error(5));
+        assert!(!is_fatal_tray_error(0x8000_4005));
+        assert!(!is_fatal_tray_error(1460));
+        assert!(!is_fatal_tray_error(0));
+        assert!(!is_fatal_tray_error(2));
+    }
 }
